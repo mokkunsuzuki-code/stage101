@@ -1,10 +1,12 @@
 """
-qs_tls_server.py - QS-TLS Server
-QKD + X25519 ハイブリッド鍵交換 + レコード層 + 鍵更新
+qs_tls_server.py - QS-TLS Server (Stage101)
+QKD + X25519 ハイブリッド鍵交換 + レコード層 + 鍵更新 + 暗号化ファイル受信
 """
 
 import socket
 import json
+import base64
+import hashlib
 from typing import Any, Tuple
 
 from crypto_utils import (
@@ -19,6 +21,8 @@ from qs_tls_common import (
     RECORD_TYPE_APPLICATION_DATA,
     RECORD_TYPE_KEY_UPDATE,
     RECORD_TYPE_ALERT,
+    RECORD_TYPE_FILE_META,
+    RECORD_TYPE_FILE_CHUNK,
     send_record,
     recv_record,
     encrypt_app_data,
@@ -29,7 +33,7 @@ import pq_sign
 
 
 HOST = "127.0.0.1"
-PORT = 50100  # Stage100 用ポート
+PORT = 50100  # Stage100 / 101 共通ポート
 
 
 # ======== PQ鍵ロード（dict / tuple 両対応） ========
@@ -38,30 +42,31 @@ def _normalize_pq_keys(info: Any) -> Tuple[bytes, bytes]:
     """
     pq_sign の戻り値を (public_key_bytes, secret_key_bytes) に正規化
     """
-    import base64
+    def _to_bytes(x):
+        if isinstance(x, str):
+            return base64.b64decode(x)
+        if isinstance(x, (bytes, bytearray)):
+            return bytes(x)
+        raise RuntimeError("pq_sign の鍵形式が予期しない型です。")
 
-    # dict の場合
     if isinstance(info, dict):
         pk_b64 = info.get("public_key_b64") or info.get("public_key")
-        sk_b64 = info.get("private_key_b64") or info.get("private_key") or info.get("secret_key")
+        sk_b64 = (
+            info.get("private_key_b64")
+            or info.get("private_key")
+            or info.get("secret_key")
+        )
         if not pk_b64 or not sk_b64:
             raise RuntimeError("pq_sign の dict に public_key / private_key が含まれていません。")
 
-        pk = base64.b64decode(pk_b64) if isinstance(pk_b64, str) else pk_b64
-        sk = base64.b64decode(sk_b64) if isinstance(sk_b64, str) else sk_b64
+        pk = _to_bytes(pk_b64)
+        sk = _to_bytes(sk_b64)
+        return pk, sk
 
-        if not isinstance(pk, (bytes, bytearray)) or not isinstance(sk, (bytes, bytearray)):
-            raise RuntimeError("pq_sign の鍵が bytes 形式になっていません。")
-        return bytes(pk), bytes(sk)
-
-    # tuple/list の場合
     if isinstance(info, (tuple, list)) and len(info) >= 2:
-        pk_b64, sk_b64 = info[0], info[1]
-        pk = base64.b64decode(pk_b64) if isinstance(pk_b64, str) else pk_b64
-        sk = base64.b64decode(sk_b64) if isinstance(sk_b64, str) else sk_b64
-        if not isinstance(pk, (bytes, bytearray)) or not isinstance(sk, (bytes, bytearray)):
-            raise RuntimeError("pq_sign の tuple 鍵が bytes 形式ではありません。")
-        return bytes(pk), bytes(sk)
+        pk = _to_bytes(info[0])
+        sk = _to_bytes(info[1])
+        return pk, sk
 
     raise RuntimeError("pq_sign.ensure_server_keys() の戻り値形式が想定外です。")
 
@@ -81,7 +86,7 @@ def load_or_create_pq_keys() -> Tuple[bytes, bytes]:
 # ======== メイン ========
 
 def main():
-    print("=== QS-TLS Server (Stage100) ===")
+    print("=== QS-TLS Server (Stage101: File Transfer Enabled) ===")
 
     # QKD鍵ロード
     qkd_key = load_qkd_key("final_key.bin")
@@ -153,19 +158,26 @@ def main():
             shared_secret = derive_shared_secret(server_x_priv, client_x_pub)
             aes_key = hybrid_derive_aes_key(qkd_key, shared_secret, length=32)
             print(f"[Server] ハイブリッドAES鍵 長さ: {len(aes_key)} バイト (AES-256)")
-            print("[Server] Handshake 完了。アプリケーションデータ受信を開始します。")
+            print("[Server] Handshake 完了。アプリケーションデータ／ファイル受信を開始します。")
 
-            # === Application Data ループ ===
             current_key = aes_key
+
+            # ファイル受信状態
+            file_out = None
+            remaining_bytes = 0
+            file_hash = None
+            file_path = None
+
+            # === Application Data / File Transfer ループ ===
             while True:
                 rtype, payload = recv_record(conn)
 
                 if rtype == RECORD_TYPE_APPLICATION_DATA:
-                    # 暗号化データの復号
+                    # 暗号化テキストの復号
                     try:
                         plaintext = decrypt_app_data(current_key, payload)
                     except Exception as e:
-                        print("[Server] 復号に失敗:", e)
+                        print("[Server] テキスト復号に失敗:", e)
                         continue
 
                     text = plaintext.decode("utf-8", errors="replace")
@@ -180,6 +192,65 @@ def main():
                     enc_payload = encrypt_app_data(current_key, reply.encode("utf-8"))
                     send_record(conn, RECORD_TYPE_APPLICATION_DATA, enc_payload)
                     print("[Server] エコーメッセージ送信")
+
+                elif rtype == RECORD_TYPE_FILE_META:
+                    # ファイルメタ情報（暗号化済み）を受信
+                    try:
+                        meta_plain = decrypt_app_data(current_key, payload)
+                        meta = json.loads(meta_plain.decode("utf-8"))
+                    except Exception as e:
+                        print("[Server] ファイルメタ情報の復号/解析に失敗:", e)
+                        continue
+
+                    filename = meta.get("filename") or "received.bin"
+                    filesize = int(meta.get("filesize") or 0)
+                    if filesize <= 0:
+                        print("[Server] 警告: filesize が 0 以下です。")
+                    safe_name = filename.replace("/", "_").replace("\\", "_")
+                    file_path = f"received_{safe_name}"
+
+                    try:
+                        file_out = open(file_path, "wb")
+                    except Exception as e:
+                        print("[Server] ファイルオープンに失敗:", e)
+                        file_out = None
+                        file_hash = None
+                        remaining_bytes = 0
+                        continue
+
+                    remaining_bytes = filesize
+                    file_hash = hashlib.sha256()
+                    print(f"[Server] ファイル受信開始: {file_path} ({filesize} bytes)")
+
+                elif rtype == RECORD_TYPE_FILE_CHUNK:
+                    # ファイル本体チャンク
+                    if file_out is None:
+                        print("[Server] ファイルメタ情報なしで FILE_CHUNK を受信しました。無視します。")
+                        continue
+
+                    try:
+                        chunk_plain = decrypt_app_data(current_key, payload)
+                    except Exception as e:
+                        print("[Server] ファイルチャンク復号に失敗:", e)
+                        continue
+
+                    file_out.write(chunk_plain)
+                    if file_hash is not None:
+                        file_hash.update(chunk_plain)
+
+                    remaining_bytes -= len(chunk_plain)
+                    if remaining_bytes > 0:
+                        print(f"[Server] 受信中... 残り {remaining_bytes} bytes")
+                    else:
+                        file_out.close()
+                        file_out = None
+                        digest = file_hash.hexdigest() if file_hash is not None else "(no hash)"
+                        print("[Server] ファイル受信完了:")
+                        print(f"  Path : {file_path}")
+                        print(f"  SHA256: {digest}")
+                        remaining_bytes = 0
+                        file_hash = None
+                        file_path = None
 
                 elif rtype == RECORD_TYPE_KEY_UPDATE:
                     # 鍵更新

@@ -1,9 +1,9 @@
 """
 qs_tls_common.py - QS-TLS (Quantum-Secure Mini TLS) 共通ユーティリティ
 
-・レコード層（Record Header + Payload）
-・鍵更新用 HKDF
-・定数定義
+Stage101:
+  - レコードタイプにファイル転送用を追加
+  - アプリケーションデータと同じ仕組みでファイルチャンクも暗号化
 """
 
 import socket
@@ -19,8 +19,10 @@ from crypto_utils import encrypt_aes_gcm, decrypt_aes_gcm, b64e, b64d
 
 RECORD_TYPE_ALERT = 21            # 警告 / 終了
 RECORD_TYPE_HANDSHAKE = 22        # ハンドシェイクメッセージ（JSON）
-RECORD_TYPE_APPLICATION_DATA = 23 # アプリケーションデータ（暗号化）
+RECORD_TYPE_APPLICATION_DATA = 23 # アプリケーションデータ（暗号化テキスト）
 RECORD_TYPE_KEY_UPDATE = 24       # 鍵更新通知
+RECORD_TYPE_FILE_META = 25        # ファイル情報（ファイル名・サイズなど）
+RECORD_TYPE_FILE_CHUNK = 26       # ファイル本体データ（分割チャンク）
 
 
 # ======== レコード送受信 ========
@@ -66,7 +68,7 @@ def recv_record(conn: socket.socket) -> Tuple[int, bytes]:
     return record_type, payload
 
 
-# ======== アプリケーションデータの暗号化・復号 ========
+# ======== アプリケーションデータ／ファイルチャンクの暗号化・復号 ========
 
 def encrypt_app_data(aes_key: bytes, plaintext: bytes) -> bytes:
     """
@@ -78,6 +80,8 @@ def encrypt_app_data(aes_key: bytes, plaintext: bytes) -> bytes:
         "nonce": "<base64>",
         "ciphertext": "<base64>"
       }
+
+    ファイルチャンクの暗号化にも同じ関数を利用する。
     """
     import json
 
@@ -91,7 +95,8 @@ def encrypt_app_data(aes_key: bytes, plaintext: bytes) -> bytes:
 
 def decrypt_app_data(aes_key: bytes, payload: bytes) -> bytes:
     """
-    encrypt_app_data で作った JSON ペイロードを復号して平文バイト列を返す
+    encrypt_app_data で作った JSON ペイロードを復号して平文バイト列を返す。
+    アプリケーションデータ／ファイルチャンクで共通利用。
     """
     import json
 

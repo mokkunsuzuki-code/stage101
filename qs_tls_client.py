@@ -1,10 +1,12 @@
 """
-qs_tls_client.py - QS-TLS Client
-QKD + X25519 ハイブリッド鍵交換 + レコード層 + 鍵更新
+qs_tls_client.py - QS-TLS Client (Stage101)
+QKD + X25519 ハイブリッド鍵交換 + レコード層 + 鍵更新 + 暗号化ファイル送信
 """
 
 import socket
 import json
+import os
+import base64
 from typing import Any
 
 from crypto_utils import (
@@ -19,6 +21,8 @@ from qs_tls_common import (
     RECORD_TYPE_APPLICATION_DATA,
     RECORD_TYPE_KEY_UPDATE,
     RECORD_TYPE_ALERT,
+    RECORD_TYPE_FILE_META,
+    RECORD_TYPE_FILE_CHUNK,
     send_record,
     recv_record,
     encrypt_app_data,
@@ -35,23 +39,21 @@ PORT = 50100
 # ======== PQ 公開鍵ロード（dict / tuple 両対応） ========
 
 def _normalize_pq_public_key(info: Any) -> bytes:
-    import base64
+    def _to_bytes(x):
+        if isinstance(x, str):
+            return base64.b64decode(x)
+        if isinstance(x, (bytes, bytearray)):
+            return bytes(x)
+        raise RuntimeError("pq_sign 公開鍵形式が予期しない型です。")
 
     if isinstance(info, dict):
         pk_b64 = info.get("public_key_b64") or info.get("public_key")
         if not pk_b64:
             raise RuntimeError("pq_sign の dict に public_key が含まれていません。")
-        pk = base64.b64decode(pk_b64) if isinstance(pk_b64, str) else pk_b64
-        if not isinstance(pk, (bytes, bytearray)):
-            raise RuntimeError("pq_sign の公開鍵が bytes 形式になっていません。")
-        return bytes(pk)
+        return _to_bytes(pk_b64)
 
     if isinstance(info, (tuple, list)) and len(info) >= 1:
-        pk_b64 = info[0]
-        pk = base64.b64decode(pk_b64) if isinstance(pk_b64, str) else pk_b64
-        if not isinstance(pk, (bytes, bytearray)):
-            raise RuntimeError("pq_sign の公開鍵(tuple) が bytes 形式になっていません。")
-        return bytes(pk)
+        return _to_bytes(info[0])
 
     raise RuntimeError("pq_sign.ensure_server_keys() の戻り値が想定外です。")
 
@@ -71,9 +73,6 @@ def load_pq_public_key_only() -> bytes:
 # ======== PQ 署名検証ラッパー ========
 
 def verify_pq_signature(message: bytes, signature: bytes, public_key: bytes) -> bool:
-    """
-    pq_sign の検証関数名の違いを吸収するラッパー
-    """
     if hasattr(pq_sign, "verify_signature"):
         return pq_sign.verify_signature(message, signature, public_key)
     if hasattr(pq_sign, "verify_message"):
@@ -85,10 +84,55 @@ def verify_pq_signature(message: bytes, signature: bytes, public_key: bytes) -> 
     return True
 
 
+# ======== ファイル送信ロジック ========
+
+def send_encrypted_file(sock: socket.socket, aes_key: bytes) -> None:
+    """
+    ユーザーからファイルパスを聞き、QS-TLS 上で暗号化して送信する。
+    """
+    path = input("送信したいファイルのパスを入力してください: ").strip()
+    if not path:
+        print("[Client] ファイルパスが空です。中止します。")
+        return
+    if not os.path.isfile(path):
+        print(f"[Client] ファイルが見つかりません: {path}")
+        return
+
+    filesize = os.path.getsize(path)
+    filename = os.path.basename(path)
+
+    # 1) ファイルメタ情報を送信（暗号化）
+    meta = {
+        "msg_type": "file_meta",
+        "filename": filename,
+        "filesize": filesize,
+    }
+    meta_plain = json.dumps(meta).encode("utf-8")
+    enc_meta = encrypt_app_data(aes_key, meta_plain)
+    send_record(sock, RECORD_TYPE_FILE_META, enc_meta)
+    print(f"[Client] ファイルメタ情報送信: {filename} ({filesize} bytes)")
+
+    # 2) ファイル本体をチャンクに分割して送信
+    chunk_size = 4096
+    sent_bytes = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            enc_chunk = encrypt_app_data(aes_key, chunk)
+            send_record(sock, RECORD_TYPE_FILE_CHUNK, enc_chunk)
+            sent_bytes += len(chunk)
+            print(f"[Client] 送信中... {sent_bytes}/{filesize} bytes", end="\r")
+
+    print()  # 改行
+    print(f"[Client] ファイル送信完了: {filename}")
+
+
 # ======== メイン ========
 
 def main():
-    print("=== QS-TLS Client (Stage100) ===")
+    print("=== QS-TLS Client (Stage101: File Transfer Enabled) ===")
 
     # QKD鍵ロード
     qkd_key = load_qkd_key("final_key.bin")
@@ -106,7 +150,7 @@ def main():
         ch = {
             "msg_type": "client_hello",
             "protocol": "QS-TLS-1.0",
-            "client_name": "Stage100-Client",
+            "client_name": "Stage101-Client",
             "support_groups": ["x25519"],
         }
         send_record(s, RECORD_TYPE_HANDSHAKE, json.dumps(ch).encode("utf-8"))
@@ -152,12 +196,12 @@ def main():
         aes_key = hybrid_derive_aes_key(qkd_key, shared_secret, length=32)
         current_key = aes_key
         print(f"[Client] ハイブリッドAES鍵 長さ: {len(aes_key)} バイト (AES-256)")
-        print("[Client] Handshake 完了。メッセージ送信を開始します。")
+        print("[Client] Handshake 完了。メッセージ／ファイル送信を開始します。")
 
-        # === Application Data ループ ===
+        # === Application Data / File Transfer ループ ===
         while True:
             try:
-                text = input("\n送信メッセージを入力 (/keyupdate /quit も可): ").strip()
+                text = input("\n送信メッセージを入力 (/keyupdate /sendfile /quit も可): ").strip()
             except EOFError:
                 text = "/quit"
 
@@ -175,6 +219,11 @@ def main():
                 send_record(s, RECORD_TYPE_KEY_UPDATE, b"")
                 current_key = update_application_key(current_key)
                 print("[Client] KeyUpdate を送信し、ローカル鍵を更新しました。")
+                continue
+
+            elif text == "/sendfile":
+                # ファイル暗号化送信
+                send_encrypted_file(s, current_key)
                 continue
 
             else:
